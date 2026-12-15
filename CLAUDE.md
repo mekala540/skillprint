@@ -7,7 +7,7 @@ intent. It is not a malware scanner.
 
 **Project context lives in the sibling repo:** read `docs/CONTEXT.md` in
 github.com/mekala540/skilllab (locally `~/Documents/skilllab/docs/CONTEXT.md`) for the mission,
-the fixed rules (neutrality, credit to mekala540 with no co-author lines, privacy), current
+the fixed rules (neutrality, credit to mekala540, co-author Sonu Mekala, no Claude co-author lines, privacy), current
 state and next steps.
 
 ## Setup and tests

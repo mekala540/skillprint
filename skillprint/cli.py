@@ -116,6 +116,8 @@ def text_report(r: Report, details: bool, ins: Insights | None = None, hide=lamb
         out.append(f"  ({_fmt(ignored)} pattern matches in docs and prose ignored: they describe, they don't run)")
     if r.test_files:
         out.append(f"  ({_fmt(r.test_files)} test file{'s' if r.test_files != 1 else ''} skipped: they don't ship to the agent)")
+    if r.ci_files:
+        out.append(f"  ({_fmt(r.ci_files)} CI file{'s' if r.ci_files != 1 else ''} in .github/ skipped: they don't ship to the agent)")
     if r.inactive_scripts or r.inactive_findings or r.inactive_hooks:
         out.append(f"  ({_fmt(len(r.inactive_scripts))} scripts, {_fmt(len(r.inactive_hooks))} hooks and "
                    f"{_fmt(len(r.inactive_findings))} flagged lines sit in folders the agent never loads: not counted above)")

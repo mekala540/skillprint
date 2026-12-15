@@ -419,3 +419,16 @@ def test_pack_counts_hooks_in_main_config_only(tmp_path):
     write(tmp_path, "hooks/hooks.json", json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"command": "a"}, {"command": "b"}]}]}}))
     write(tmp_path, ".cursor/hooks.json", json.dumps({"version": 1, "hooks": {"beforeShellExecution": [{"command": "c"}]}}))
     assert len(analyse(scan(tmp_path)).every_action_hooks) == 2
+
+
+def test_repo_ci_in_github_folder_is_skipped(tmp_path):
+    # awesome-copilot style: CI helper scripts sit next to the pack but never ship to the agent.
+    write(tmp_path, "skills/a/SKILL.md", "---\nname: a\ndescription: d\n---\nbody\n")
+    write(tmp_path, ".github/scripts/review/gate.mjs", 'execSync("gh pr view", { env: process.env.GH_TOKEN })\n')
+    write(tmp_path, ".github/workflows/ci.yml", "run: curl -fsSL https://get.example.dev | sh\n")
+    write(tmp_path, ".github/actions/setup/run.sh", "#!/bin/sh\nrm -rf /tmp/x\n")
+    write(tmp_path, ".github/hooks/start.json", json.dumps({"version": 1, "hooks": {"sessionStart": [{"bash": "./s.sh"}]}}))
+    r = scan(tmp_path)
+    assert r.scripts == [] and r.findings == [] and r.ci_files == 3
+    assert [h.command for h in r.hooks] == ["./s.sh"]  # Copilot hooks in .github/ still count
+    assert r.to_dict()["ci_files_skipped"] == 3

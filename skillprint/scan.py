@@ -37,6 +37,9 @@ HOOK_EVENTS_EVERY_ACTION = {
 HOOK_CONFIG = re.compile(r"^(.*hooks?.*|plugin|settings(\.local)?)\.json$", re.I)
 # GitHub Copilot loads every JSON file in .github/hooks/ and ~/.copilot/hooks/, whatever its name.
 COPILOT_HOOK_DIR = re.compile(r"(^|/)\.(github|copilot)/hooks/[^/]+\.json$")
+# A repo's own CI (GitHub Actions workflows and their helper scripts) never ships to the agent.
+# The rest of .github/ can: Copilot loads hooks, skills and agents from it.
+CI_PATH = re.compile(r"(^|/)\.github/(workflows|scripts|actions)/")
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec|fixtures?)(/|$)|(\.test\.|\.spec\.|_test\.py$|(^|/)test_[^/]*\.py$)")
 PLACEHOLDER_DOMAIN = re.compile(r"(^|\.)(example\.(com|org|net|test)|localhost|w3\.org|schema\.org|test|invalid)$")
 
@@ -101,6 +104,7 @@ class Report:
     findings: list[Finding] = field(default_factory=list)
     doc_mentions: dict[str, int] = field(default_factory=dict)
     test_files: int = 0
+    ci_files: int = 0
     network_domains: dict[str, int] = field(default_factory=dict)
     layout: str = "pack"             # "pack" (a repo), "claude-home" (~/.claude) or "claude-skills" (a skills dir)
     # Things inside folders Claude Code never loads: on disk, but never run by the agent.
@@ -170,6 +174,7 @@ class Report:
             "hook_events": sorted({h.event for h in self.hooks}),
             "hooks_by_config": {k: len(v) for k, v in self.hooks_by_config().items()},
             "test_files_skipped": self.test_files,
+            "ci_files_skipped": self.ci_files,
             "never_loaded": {"skills": len(self.skills) - len(self.loaded_skills),
                              "scripts": len(self.inactive_scripts), "hooks": len(self.inactive_hooks),
                              "findings": len(self.inactive_findings)},
@@ -453,6 +458,10 @@ def scan(root: str | os.PathLike) -> Report:
             _scan_text(rel, _code_blocks(text), report, as_findings=True)
             _scan_hidden(rel, text, report)  # the agent reads every word of a SKILL.md
             _scan_text(rel, re.sub(r"```.*?```", "", text, flags=re.S), report, as_findings=False)
+            continue
+
+        if CI_PATH.search(rel.replace(os.sep, "/")):
+            report.ci_files += 1
             continue
 
         if TEST_PATH.search(rel.replace(os.sep, "/")):
