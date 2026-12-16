@@ -73,9 +73,18 @@ class Skill:
     body_tokens: int
     name_tokens: int = 0
     listing_desc_tokens: int = 0     # description after Claude Code's per-skill cap
+    listing_desc_chars: int = 0      # same, in characters (Claude Code budgets the listing in characters)
     loaded: bool = True              # False: sits where Claude Code never looks
     source: str = ""                 # top-level folder or plugin it came from
     digest: str = ""                 # hash of SKILL.md, so diff mode sees edits that keep the size
+
+
+@dataclass
+class Command:
+    """A slash command. Claude Code lists commands in the same listing as skills."""
+    name: str
+    path: str
+    listing_desc_chars: int = 0
 
 
 @dataclass
@@ -107,6 +116,8 @@ class Report:
     ci_files: int = 0
     network_domains: dict[str, int] = field(default_factory=dict)
     layout: str = "pack"             # "pack" (a repo), "claude-home" (~/.claude) or "claude-skills" (a skills dir)
+    plugin_name: str = ""            # a pack that is one Claude Code plugin: its skills list as "<plugin>:<skill>"
+    commands: list[Command] = field(default_factory=list)  # slash commands that share the skill listing
     # Things inside folders Claude Code never loads: on disk, but never run by the agent.
     inactive_scripts: list[str] = field(default_factory=list)
     inactive_hooks: list[Hook] = field(default_factory=list)
@@ -173,6 +184,7 @@ class Report:
             "hooks_every_action": self.hooks_every_action,
             "hook_events": sorted({h.event for h in self.hooks}),
             "hooks_by_config": {k: len(v) for k, v in self.hooks_by_config().items()},
+            "commands": len(self.commands),
             "test_files_skipped": self.test_files,
             "ci_files_skipped": self.ci_files,
             "never_loaded": {"skills": len(self.skills) - len(self.loaded_skills),
@@ -239,7 +251,63 @@ def _layout(root: Path) -> str:
         return "claude-home"
     if root.name == "skills" and root.parent.name == ".claude":
         return "claude-skills"
+    if (root / ".claude-plugin" / "plugin.json").is_file() and _root_is_installed(root):
+        return "plugin"
     return "pack"
+
+
+def _root_is_installed(root: Path) -> bool:
+    """A root plugin.json is what users install unless the repo's marketplace installs its
+    plugins from other folders (claude-mem's root manifest, say, while users get ./plugin)."""
+    try:
+        data = json.loads((root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True  # no marketplace: the folder itself is the plugin
+    sources = [p.get("source") for p in (data.get("plugins") or []) if isinstance(p, dict)]
+    return any(isinstance(src, str) and src.rstrip("/") in (".", "") for src in sources)
+
+
+def _manifest(plugin_root: Path) -> dict:
+    try:
+        data = json.loads((plugin_root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _manifest_dirs(plugin_root: Path, key: str) -> list[Path]:
+    """Folders a plugin manifest names for `key` ("skills", "commands"), or the default folder."""
+    value = _manifest(plugin_root).get(key)
+    paths = [value] if isinstance(value, str) else [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+    return [(plugin_root / v).resolve() for v in paths] or [(plugin_root / key).resolve()]
+
+
+def _plugin_skill_dirs(plugin_root: Path) -> tuple[set[Path], set[Path]]:
+    """(folders whose direct subfolders are skills, folders that are themselves one skill)."""
+    parents, singles = set(), set()
+    for d in _manifest_dirs(plugin_root, "skills"):
+        (singles if (d / "SKILL.md").is_file() else parents).add(d)
+    return parents, singles
+
+
+def _commands(dirs: list[Path], root: Path) -> list[Command]:
+    """Slash commands: every .md file in a commands folder. The listing shows the frontmatter
+    description, or the first line of the file when there is none."""
+    out = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.rglob("*.md")):
+            text = _read_text(f)
+            if text is None:
+                continue
+            fm = _parse_frontmatter(text)
+            desc = fm.get("description", "")
+            if not desc:
+                body = FRONTMATTER_RE.sub("", text, count=1)
+                desc = next((l.strip().lstrip("#").strip() for l in body.splitlines() if l.strip()), "")
+            out.append(Command(f.stem, os.path.relpath(f, root), len(desc[:DESC_CAP_CHARS])))
+    return out
 
 
 def _loaded(path: Path, root: Path, layout: str, plugin_roots: list[Path]) -> bool:
@@ -248,12 +316,19 @@ def _loaded(path: Path, root: Path, layout: str, plugin_roots: list[Path]) -> bo
     repo copied into the folder, is never loaded. Outside Claude Code layouts, every skill counts."""
     if layout == "pack":
         return True
+    if layout == "plugin":
+        parents, singles = _plugin_skill_dirs(root)
+        return path.parent.resolve() in singles or path.parent.parent.resolve() in parents
     skill_dir_parent = path.parent.parent
     skills_dirs = {root / "skills", root / "skills" / "synced"} if layout == "claude-home" \
         else {root, root / "synced"}
     if skill_dir_parent in skills_dirs:
         return True
-    return any(skill_dir_parent == p / "skills" for p in plugin_roots)
+    for p in plugin_roots:
+        parents, singles = _plugin_skill_dirs(p)
+        if path.parent.resolve() in singles or skill_dir_parent.resolve() in parents:
+            return True
+    return False
 
 
 def _source(path: Path, root: Path, plugin_roots: list[Path]) -> str:
@@ -427,6 +502,12 @@ def scan(root: str | os.PathLike) -> Report:
     layout = _layout(root)
     plugin_roots = _installed_plugins(root) if layout == "claude-home" else []
     report = Report(root=str(root), layout=layout)
+    manifest = root / ".claude-plugin" / "plugin.json"
+    if layout in ("pack", "plugin") and manifest.is_file():
+        try:
+            report.plugin_name = str(json.loads(manifest.read_text(encoding="utf-8")).get("name") or "")
+        except (ValueError, OSError):
+            pass
     seen_skills: dict[str, Skill] = {}
     loaded_dirs: set[str] = set()
 
@@ -448,6 +529,7 @@ def scan(root: str | os.PathLike) -> Report:
             listing = (desc + (" " + when if when else ""))[:DESC_CAP_CHARS]
             cand = Skill(name, rel, est_tokens(f"{name}: {desc}"), est_tokens(body),
                          name_tokens=est_tokens(name), listing_desc_tokens=est_tokens(listing),
+                         listing_desc_chars=len(listing),
                          loaded=_loaded(path, root, layout, plugin_roots), source=_source(path, root, plugin_roots),
                          digest=hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16])
             if cand.loaded:
@@ -492,6 +574,14 @@ def scan(root: str | os.PathLike) -> Report:
             _scan_text(rel, text, report, as_findings=False)  # docs: counted, not flagged
 
     report.skills = sorted(seen_skills.values(), key=lambda s: s.path)
+    if layout == "plugin":
+        command_dirs = _manifest_dirs(root, "commands")
+    elif layout == "claude-home":
+        command_dirs = [root / "commands"] + [d for p in plugin_roots for d in _manifest_dirs(p, "commands")]
+    else:
+        command_dirs = []  # a plain repo: how its commands would be installed is unknown
+    skill_names = {s.name.strip().lower() for s in report.loaded_skills}
+    report.commands = [c for c in _commands(command_dirs, root) if c.name.lower() not in skill_names]
     if layout != "pack":
         _set_aside_inactive(report, root, loaded_dirs)
     return report
@@ -500,11 +590,15 @@ def scan(root: str | os.PathLike) -> Report:
 def _set_aside_inactive(report: Report, root: Path, loaded_dirs: set[str]) -> None:
     """Inside the skills folder, only files belonging to a loaded skill can ever run. A repo copied
     in wholesale brings scripts, hooks and flagged code that the agent never sees."""
-    skills_dir = os.path.normpath(str(root / "skills" if report.layout == "claude-home" else root))
+    if report.layout == "plugin":
+        parents, _ = _plugin_skill_dirs(root)
+        skills_dirs = [os.path.normpath(str(d)) for d in parents]
+    else:
+        skills_dirs = [os.path.normpath(str(root / "skills" if report.layout == "claude-home" else root))]
 
     def active(rel: str) -> bool:
-        ap = os.path.normpath(os.path.join(str(root), rel))
-        if not (ap == skills_dir or ap.startswith(skills_dir + os.sep)):
+        ap = os.path.normpath(os.path.join(str(root.resolve()), rel))
+        if not any(ap == d or ap.startswith(d + os.sep) for d in skills_dirs):
             return True
         return any(ap.startswith(d + os.sep) for d in loaded_dirs)
 

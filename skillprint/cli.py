@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .diff import Diff, diff
 from .scan import scan, is_claude_home, Report, HOOK_EVENTS_EVERY_ACTION
-from .insights import analyse, redactor, Insights
+from .insights import LISTING_BUDGET_CHARS, analyse, redactor, Insights
 from . import html as html_report
 
 LABELS = {
@@ -79,16 +79,21 @@ def text_report(r: Report, details: bool, ins: Insights | None = None, hide=lamb
     out.append(f"  Footprint            {r.footprint.upper()}")
     if r.layout != "pack":
         extra = f"  (+{_fmt(ins.not_loaded)} SKILL.md files Claude Code never loads)" if ins.not_loaded else ""
-        out.append(f"  Agent can use        {_fmt(lst.skills)} skills{extra}")
+        cmds = f" + {_fmt(len(r.commands))} slash commands" if r.commands else ""
+        out.append(f"  Agent can use        {_fmt(len(r.loaded_skills))} skills{cmds}{extra}")
     else:
         copies = f" ({_fmt(r.skill_files)} SKILL.md files incl. copies)" if r.skill_files != len(r.skills) else ""
         out.append(f"  Skills               {_fmt(len(r.skills))}{copies}")
-    shown = f"{_fmt(lst.described)} with descriptions, {_fmt(lst.names_only)} names only" if lst.names_only \
-        else "all with descriptions"
+    if lst.names_only:
+        shown = f"{_fmt(lst.described)} with descriptions, {_fmt(lst.names_only)} names only"
+    elif lst.shortened:
+        shown = f"{_fmt(lst.described)} in full, {_fmt(lst.shortened)} cut to ≈{_fmt(lst.cut_to)} characters"
+    else:
+        shown = "all with full descriptions"
     out.append(f"  Skill listing        ≈{_fmt(lst.tokens)} tokens every turn in Claude Code ({shown};"
-               f" budget ≈{_fmt(lst.budget)} for a {lst.context_window // 1000}k-token model)")
+               f" budget {_fmt(lst.budget_chars)} characters)")
     if lst.full_tokens > lst.tokens:
-        out.append(f"                       descriptions shipped: ≈{_fmt(lst.full_tokens)} tokens, most cut by the budget")
+        out.append(f"                       descriptions shipped: ≈{_fmt(lst.full_tokens)} tokens, cut to fit the budget")
     out.append(f"  Loaded when used     ≈{_fmt(r.on_use_tokens)} tokens (all skill bodies)")
     out.append(f"  Scripts              {_fmt(len(r.scripts))}")
     groups = r.hooks_by_config()
@@ -256,8 +261,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="your company's domain, e.g. example.com (repeatable); other domains are flagged as external")
     p.add_argument("--redact", action="store_true",
                    help="hide internal domains, your home folder and user name in the output")
-    p.add_argument("--context-window", type=int, default=200_000, metavar="TOKENS",
-                   help="model context window for the Claude Code listing budget (default 200000; 1000000 for 1M models)")
+    p.add_argument("--listing-budget", type=int, default=LISTING_BUDGET_CHARS, metavar="CHARS",
+                   help=f"Claude Code's skill-listing budget in characters (default {LISTING_BUDGET_CHARS:,}, "
+                        "measured in Claude Code 2.1.347; change it if you set SLASH_COMMAND_TOOL_CHAR_BUDGET)")
+    p.add_argument("--context-window", type=int, default=None, help=argparse.SUPPRESS)  # no longer used
     p.add_argument("--version", action="version", version=__version__)
     a = p.parse_args(argv)
 
@@ -274,7 +281,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("skillprint: no SKILL.md files or hooks found here. Is this an agent skill pack?",
                   file=sys.stderr)
-    ins = analyse(r, a.context_window, a.internal_domain)
+    if a.context_window is not None:
+        print("skillprint: --context-window is no longer used; Claude Code's skill listing has a fixed character "
+              "budget (see --listing-budget)", file=sys.stderr)
+    ins = analyse(r, a.listing_budget, a.internal_domain)
     hide = redactor(a.internal_domain, r.root) if a.redact else (lambda t: t)
     if a.json:
         d = r.to_dict()

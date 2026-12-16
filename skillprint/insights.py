@@ -8,11 +8,21 @@ from dataclasses import dataclass, field
 
 from .scan import Report, HOOK_EVENTS_EVERY_ACTION
 
-# Claude Code's skill listing: every name is always listed; descriptions are dropped once the
-# listing passes a budget of 1% of the model's context window (see the Claude Code docs,
-# "Skill descriptions are cut short"). Modelled in tokens, so figures are estimates.
-LISTING_BUDGET_FRACTION = 0.01
+# Claude Code's skill listing, as measured in Claude Code 2.1.347 (December 2026) on Haiku,
+# Sonnet and Opus 5.5 by capturing the request it sends: one line per skill, "- name: description".
+# The listing has a budget of 30,000 characters (Claude Code logs "Skill listing over budget:
+# ... > 30000 budget — descriptions will be truncated"). Names always fit first; when the full
+# listing is over budget, the room left after the names is shared evenly and longer descriptions
+# are cut to their share (shorter ones keep their full text). Only when the names alone exceed
+# the budget are descriptions dropped, leaving names only. Claude Code's built-in skills and the
+# user's other skills share the same budget.
+LISTING_BUDGET_CHARS = 30_000
+# Claude Code's own 15 built-in skills take this much of the budget and keep their full text.
+BUILTIN_LISTING_CHARS = 6_634
 ENTRY_OVERHEAD_TOKENS = 3  # list marker, separators
+NAME_LINE = 3         # "- " + newline
+DESC_SEP = 2          # ": " between name and description
+CUT_MARK = 15         # a cut description keeps about its share minus this (fitted to the measured runs)
 
 # What to look at first. Ordinary tool behaviour (running commands) is context, not a concern.
 REVIEW_FIRST = {"pipe_to_shell", "hidden_unicode", "secrets_access"}
@@ -31,14 +41,31 @@ LABELS = {
 
 @dataclass
 class Listing:
-    context_window: int
-    budget: int                 # tokens the listing may use
-    skills: int                 # skills in the listing
-    names_tokens: int           # cost of listing every name, always paid
-    full_tokens: int            # cost if every description fit
-    tokens: int                 # what the listing actually costs per turn
-    described: int              # skills that keep their description
+    budget_chars: int           # characters the listing may use
+    skills: int                 # entries in the listing: skills plus slash commands
+    names_chars: int            # cost of listing every name, always paid
+    full_chars: int             # cost if every description fit
+    chars: int                  # what the listing actually costs per turn
+    described: int              # skills that keep their full description
+    shortened: int              # skills whose description is cut to fit
     names_only: int             # skills listed by name alone
+    cut_to: int = 0             # characters a cut description keeps (0 if none are cut)
+
+    @property
+    def budget(self) -> int:
+        return self.budget_chars // 4
+
+    @property
+    def names_tokens(self) -> int:
+        return self.names_chars // 4
+
+    @property
+    def full_tokens(self) -> int:
+        return self.full_chars // 4
+
+    @property
+    def tokens(self) -> int:
+        return self.chars // 4
 
 
 @dataclass
@@ -65,22 +92,35 @@ class Insights:
     headline: str = ""
 
 
-def listing(r: Report, context_window: int = 200_000) -> Listing:
-    loaded = r.loaded_skills
-    budget = int(context_window * LISTING_BUDGET_FRACTION)
-    names = sum(s.name_tokens + ENTRY_OVERHEAD_TOKENS for s in loaded)
-    descs = sorted(s.listing_desc_tokens for s in loaded)
-    full = names + sum(descs)
-    if full <= budget:
-        return Listing(context_window, budget, len(loaded), names, full, full, len(loaded), 0)
-    # Over budget: Claude Code keeps descriptions for the skills you use most. Usage isn't
-    # visible on disk, so count how many average-sized descriptions fit in what's left.
-    room = max(0, budget - names)
-    avg = (sum(descs) / len(descs)) if descs else 0
-    described = min(len(loaded), int(room // avg)) if avg else len(loaded)
-    tokens = max(names, budget) if described < len(loaded) else full
-    return Listing(context_window, budget, len(loaded), names, full, min(tokens, full), described,
-                   len(loaded) - described)
+def listing(r: Report, budget_chars: int = LISTING_BUDGET_CHARS) -> Listing:
+    # Skills and slash commands share one listing: "- name: description" per entry.
+    entries = [(s.name, s.listing_desc_chars) for s in r.loaded_skills] + \
+              [(c.name, c.listing_desc_chars) for c in r.commands]
+    n = len(entries)
+    prefix = len(r.plugin_name) + 1 if r.plugin_name else 0  # plugin entries list as "<plugin>:<name>"
+    names = sum(prefix + len(name) + NAME_LINE for name, _ in entries)
+    descs = sorted(d for _, d in entries)
+    full = names + sum(d + DESC_SEP for d in descs if d)
+    budget_left = budget_chars - BUILTIN_LISTING_CHARS
+    if full <= budget_left:
+        return Listing(budget_chars, n, names, full, full, n, 0, 0)
+    if names >= budget_left:
+        return Listing(budget_chars, n, names, full, names, 0, 0, n)
+    # Share the room left after the names evenly; a description shorter than its share keeps
+    # its full text and passes what it doesn't use to the rest.
+    room, left, kept, cut_to = budget_left - names, len(descs), 0, 0
+    for i, d in enumerate(descs):
+        share = room // left
+        if d + DESC_SEP <= share:
+            room, left, kept = room - (d + DESC_SEP), left - 1, kept + 1
+        else:
+            cut_to = max(0, share - CUT_MARK)
+            break
+    shortened = n - kept
+    chars = names + sum(d + DESC_SEP for d in descs[:kept]) + shortened * (cut_to + DESC_SEP if cut_to else 0)
+    if not cut_to:  # no room left for even a short description
+        return Listing(budget_chars, n, names, full, names + sum(d + DESC_SEP for d in descs[:kept]), kept, 0, shortened)
+    return Listing(budget_chars, n, names, full, chars, kept, shortened, 0, cut_to)
 
 
 def _source_of(path: str, r: Report) -> str:
@@ -97,9 +137,9 @@ def _is_internal(domain: str, internal: list[str]) -> bool:
     return any(domain == d or domain.endswith("." + d) for d in internal)
 
 
-def analyse(r: Report, context_window: int = 200_000, internal_domains: list[str] | None = None) -> Insights:
+def analyse(r: Report, budget_chars: int = LISTING_BUDGET_CHARS, internal_domains: list[str] | None = None) -> Insights:
     internal = [d.lower().lstrip(".") for d in (internal_domains or [])]
-    lst = listing(r, context_window)
+    lst = listing(r, budget_chars)
 
     by: dict[str, Source] = {}
     for s in r.skills:
@@ -147,15 +187,22 @@ def _headline(r: Report, ins: Insights) -> str:
         return "Nothing is installed here: no skills or hooks."
     parts = []
     if r.layout != "pack":
-        parts.append(f"The agent can use {_plural(lst.skills, 'skill')}")
+        parts.append(f"The agent can use {_plural(len(r.loaded_skills), 'skill')}"
+                     + (f" and {_plural(len(r.commands), 'slash command')}" if r.commands else ""))
         if ins.not_loaded:
             parts[-1] += f"; {ins.not_loaded:,} more SKILL.md files sit where Claude Code never loads them"
         if lst.names_only:
             parts.append(f"{lst.names_only:,} of the usable ones show as names only, so the agent can rarely pick them")
+        elif lst.shortened:
+            parts.append(f"{lst.shortened:,} of their descriptions are cut to about {lst.cut_to:,} characters to fit "
+                         f"Claude Code's skill listing")
     else:
         parts.append(f"This pack adds {_plural(len(r.skills), 'skill')}")
         if lst.names_only:
             parts.append(f"installed into Claude Code, about {lst.names_only:,} would show as names only")
+        elif lst.shortened:
+            parts.append(f"installed into Claude Code on its own, about {lst.shortened:,} of their descriptions "
+                         f"would be cut to about {lst.cut_to:,} characters to fit the skill listing")
     n = len(ins.every_action_hooks)
     if n:
         parts.append(f"{_plural(n, 'hook')} {'runs' if n == 1 else 'run'} on every prompt or tool call")
@@ -185,11 +232,14 @@ def _actions(r: Report, ins: Insights, has_internal: bool) -> list[str]:
         acts.append(f"Clean up {ins.not_loaded:,} SKILL.md files the agent never loads (in {names}). They sit deeper "
                     f"than Claude Code looks (<skills folder>/<skill-name>/SKILL.md).{tail} If a team wants one of "
                     f"these skills, install it as its own folder; otherwise delete the copy so nobody assumes it's active.")
-    if lst.names_only:
-        acts.append(f"Trim the skill list: {lst.skills:,} skills share a listing budget of about {lst.budget:,} tokens, "
-                    f"so about {lst.names_only:,} appear by name only and are rarely chosen. Run /skill-doctor in "
-                    f"Claude Code to see which are never used, then remove them or set them to name-only in "
-                    f"skillOverrides. Biggest contributors: {_top_sources(ins, 'loaded')}.")
+    if lst.names_only or lst.shortened:
+        effect = (f"about {lst.names_only:,} appear by name only" if lst.names_only else
+                  f"about {lst.shortened:,} descriptions are cut to about {lst.cut_to:,} characters, which can remove "
+                  f"the words the agent matches requests against")
+        acts.append(f"Trim the skill list: {lst.skills:,} skills share Claude Code's {lst.budget_chars:,}-character "
+                    f"listing budget, so {effect}. Run /skill-doctor in Claude Code to see which are never used, then "
+                    f"remove them or set them to name-only in skillOverrides. Biggest contributors: "
+                    f"{_top_sources(ins, 'loaded')}.")
     if ins.review_first:
         kinds: dict[str, int] = {}
         for f in ins.review_first:

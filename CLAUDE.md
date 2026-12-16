@@ -54,10 +54,15 @@ so no syntax newer than 3.9 outside `from __future__ import annotations`.
 - Token estimates are characters ÷ 4 (`est_tokens`).
 - In Claude Code layouts (`~/.claude`, a `.claude/skills` folder) only `<skills dir>/<name>/SKILL.md`
   loads; anything deeper is "never loaded" and its scripts, hooks and findings are set aside
-  (`_set_aside_inactive`). A scanned repo (`layout == "pack"`) counts every skill as installed.
-- The listing model follows the Claude Code docs: names always listed, descriptions dropped past
-  ~1% of the context window, 1,536-char cap per description. If those docs change, update
-  `insights.py`, README "How it decides" and the HTML footer together.
+  (`_set_aside_inactive`). A scanned repo that isn't one plugin (`layout == "pack"`) counts every skill as installed.
+- The listing model follows **measured** Claude Code behavior (2.1.347), not the docs, which differ:
+  a 30,000-character budget, built-in skills take ~6,600 and keep full text, names fit first, longer
+  descriptions are cut evenly, names only when the names overflow; skills and slash commands share it;
+  1,536-char cap per description. Re-measure with a real run (log the request Claude Code sends, read
+  `Skill listing over budget` in `--debug`) before changing it, and update `insights.py`, README
+  "How it decides" and the HTML footer together.
+- A folder with `.claude-plugin/plugin.json` is layout `plugin`: skills load only from
+  `<manifest skills dir>/<name>/SKILL.md` (default `skills/`); its `commands/` count in the listing.
 - Keep README's "How it decides" section in sync with any behavior change.
 
 ## Roadmap (from README)

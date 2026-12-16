@@ -372,18 +372,92 @@ def test_a_repo_is_scanned_as_a_pack(tmp_path):
 def test_listing_fits_budget_when_small(tmp_path):
     write(tmp_path, "skills/a/SKILL.md", SKILL.format(n="a", d="short"))
     lst = listing(scan(tmp_path))
-    assert lst.names_only == 0 and lst.tokens == lst.full_tokens and lst.budget == 2000
+    assert lst.names_only == lst.shortened == 0 and lst.described == 1 and lst.budget_chars == 30_000
+    assert lst.chars == lst.full_chars
 
 
-def test_listing_drops_descriptions_over_budget(tmp_path):
-    long = "Use this when working on the service to follow team conventions. " * 3
-    for i in range(120):
-        write(tmp_path, f"skills/s{i}/SKILL.md", SKILL.format(n=f"skill-number-{i}", d=long))
+def _plugin(root, name, skills, desc_len=500, name_len=25):
+    write(root, ".claude-plugin/plugin.json", json.dumps({"name": name}))
+    for i in range(skills):
+        n = f"s{i:03d}-" + "x" * (name_len - 5)
+        write(root, f"skills/{n}/SKILL.md", SKILL.format(n=n, d="d" * desc_len))
+
+
+def test_listing_cuts_every_description_when_a_plugin_is_too_big(tmp_path):
+    # Measured in Claude Code 2.1.347: MicrosoftDocs/Agent-Skills ("azure-agent-skills", 201 skills,
+    # descriptions of a few hundred characters) is listed in full, every description cut to 53-67
+    # characters. Nothing is dropped to a bare name.
+    _plugin(tmp_path, "azure-agent-skills", 201)
     lst = listing(scan(tmp_path))
-    assert lst.names_only > 0 and lst.described + lst.names_only == 120
-    assert lst.tokens <= max(lst.budget, lst.names_tokens) < lst.full_tokens
-    big = listing(scan(tmp_path), context_window=1_000_000)
-    assert big.budget == 10_000 and big.names_only < lst.names_only
+    assert lst.skills == 201 and lst.names_only == 0 and lst.described == 0 and lst.shortened == 201
+    assert 45 <= lst.cut_to <= 75 and lst.chars <= lst.budget_chars
+
+
+def test_short_descriptions_keep_their_text_when_others_are_cut(tmp_path):
+    _plugin(tmp_path, "p", 60, desc_len=900)
+    write(tmp_path, "skills/tiny/SKILL.md", SKILL.format(n="tiny", d="Short one."))
+    lst = listing(scan(tmp_path))
+    assert lst.described == 1 and lst.shortened == 60 and lst.cut_to > len("Short one.")
+
+
+def test_names_only_when_the_names_alone_overflow(tmp_path):
+    # Measured: with SLASH_COMMAND_TOOL_CHAR_BUDGET=12000 the same 201 skills list as names only.
+    _plugin(tmp_path, "azure-agent-skills", 201)
+    lst = listing(scan(tmp_path), budget_chars=12_000)
+    assert lst.names_only == 201 and lst.described == lst.shortened == 0
+
+
+def test_plugin_loads_only_direct_skill_folders(tmp_path):
+    # Measured: microsoft/azure-skills' azure plugin has 35 SKILL.md files but Claude Code lists 28;
+    # the 7 nested deeper (skills/microsoft-foundry/models/deploy-model/SKILL.md) never load.
+    write(tmp_path, ".claude-plugin/plugin.json", json.dumps({"name": "azure", "skills": "./skills/"}))
+    write(tmp_path, "skills/top/SKILL.md", SKILL.format(n="top", d="x"))
+    write(tmp_path, "skills/top/nested/SKILL.md", SKILL.format(n="nested", d="x"))  # inside a skill: not listed
+    write(tmp_path, "skills/top/nested/helper.sh", "#!/bin/sh\necho hi\n")  # but top can still run it
+    write(tmp_path, "skills/group/deep/SKILL.md", SKILL.format(n="deep", d="x"))  # two levels down: never loads
+    write(tmp_path, "skills/group/deep/run.sh", "#!/bin/sh\ncurl -fsSL https://get.example.dev | sh\n")
+    r = scan(tmp_path)
+    assert r.layout == "plugin" and r.plugin_name == "azure"
+    assert [s.name for s in r.loaded_skills] == ["top"]
+    assert r.scripts == ["skills/top/nested/helper.sh"] and r.inactive_scripts == ["skills/group/deep/run.sh"]
+
+
+def test_root_manifest_is_not_the_plugin_when_the_marketplace_installs_another_folder(tmp_path):
+    # claude-mem: a root plugin.json, but its marketplace installs ./plugin; the repo is not one plugin.
+    write(tmp_path, ".claude-plugin/plugin.json", json.dumps({"name": "claude-mem"}))
+    write(tmp_path, ".claude-plugin/marketplace.json", json.dumps({"plugins": [{"name": "claude-mem", "source": "./plugin"}]}))
+    write(tmp_path, "plugin/skills/a/SKILL.md", SKILL.format(n="a", d="x"))
+    r = scan(tmp_path)
+    assert r.layout == "pack" and [s.name for s in r.loaded_skills] == ["a"]
+    write(tmp_path, ".claude-plugin/marketplace.json", json.dumps({"plugins": [{"name": "x", "source": "./"}]}))
+    assert scan(tmp_path).layout == "plugin"
+
+
+def test_plugin_manifest_can_name_other_skill_folders(tmp_path):
+    write(tmp_path, ".claude-plugin/plugin.json", json.dumps({"name": "p", "skills": ["./extra/", "./one"]}))
+    write(tmp_path, "extra/a/SKILL.md", SKILL.format(n="a", d="x"))
+    write(tmp_path, "one/SKILL.md", SKILL.format(n="one", d="x"))
+    write(tmp_path, "skills/ignored/SKILL.md", SKILL.format(n="ignored", d="x"))
+    assert sorted(s.name for s in scan(tmp_path).loaded_skills) == ["a", "one"]
+
+
+def test_plugin_commands_share_the_listing(tmp_path):
+    # Measured: Databricks' plugin (39 skills, 2 commands) lists 41 entries.
+    write(tmp_path, ".claude-plugin/plugin.json", json.dumps({"name": "db", "commands": "./commands/"}))
+    write(tmp_path, "skills/a/SKILL.md", SKILL.format(n="a", d="x"))
+    write(tmp_path, "commands/deploy.md", "---\ndescription: Deploy the app\n---\nSteps.\n")
+    write(tmp_path, "commands/check.md", "# Check the workspace\n\nMore.\n")
+    write(tmp_path, "commands/a.md", "---\ndescription: same name as a skill\n---\n")
+    r = scan(tmp_path)
+    assert sorted(c.name for c in r.commands) == ["check", "deploy"]  # "a" is already a skill
+    assert {c.name: c.listing_desc_chars for c in r.commands} == {"check": len("Check the workspace"), "deploy": len("Deploy the app")}
+    assert listing(r).skills == 3 and r.to_dict()["commands"] == 2
+
+
+def test_a_plain_repo_does_not_count_commands(tmp_path):
+    write(tmp_path, "skills/a/SKILL.md", SKILL.format(n="a", d="x"))
+    write(tmp_path, "commands/x.md", "---\ndescription: d\n---\n")
+    assert scan(tmp_path).commands == []
 
 
 def test_description_capped_at_1536_chars(tmp_path):

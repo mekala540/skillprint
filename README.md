@@ -44,17 +44,19 @@ skillprint diff ./skills-v1 ./skills-v2             # what changed between two v
 
 ## What the most-starred packs look like
 
-We scanned 24 of the most-starred skill repos on 12 October 2026. **Full results: [BENCHMARK.md](BENCHMARK.md).**
+We scanned 24 of the most-starred skill repos (rescanned 16 December 2026). **Full results: [BENCHMARK.md](BENCHMARK.md).**
 
-| Pack | Stars | Footprint | Skills | Names only in Claude Code (200k model) | Auto-run hooks (on every prompt or tool call) |
+| Pack | Stars | Footprint | Skills | In Claude Code's skill listing, installed alone | Auto-run hooks (on every prompt or tool call) |
 | --- | --- | --- | --- | --- | --- |
-| [obra/superpowers](https://github.com/obra/superpowers) | 285k | moderate | 15 | 0 | 1 (0) |
-| [affaan-m/ECC](https://github.com/affaan-m/ECC) | 268k | heavy | 314 | all 314 | 27 (15) |
-| [mattpocock/skills](https://github.com/mattpocock/skills) | 260k | moderate | 38 | 0 | 0 |
-| [multica-ai/andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpathy-skills) | 212k | light | 1 | 0 | 0 |
-| [Yeachan-Heo/oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode) | 39k | heavy | 48 | 7 | 30 (9) |
+| [obra/superpowers](https://github.com/obra/superpowers) | 285k | moderate | 15 | all full | 1 (0) |
+| [affaan-m/ECC](https://github.com/affaan-m/ECC) | 268k | heavy | 328 + 86 commands | 414 cut to ≈18 chars | 28 (16) |
+| [mattpocock/skills](https://github.com/mattpocock/skills) | 260k | moderate | 27 | all full | 0 (0) |
+| [multica-ai/andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpathy-skills) | 212k | light | 1 | all full | 0 (0) |
+| [Yeachan-Heo/oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode) | 39k | heavy | 85 + 2 commands | all full | 23 (8) |
 
-Claude Code gives the whole skill list a small budget (about 1% of the context window). One large pack can use it all, so every skill, including your own, shows as a bare name and is rarely picked. And 7 of 18 packs run code on every prompt or tool call. None showed signs of malice; that's exactly what a star count hides.
+Claude Code lists every installed skill and slash command each turn within a fixed budget (30,000 characters, measured in Claude Code 2.1.347). Most packs fit. A big one like ECC fills it, so every description, including your own skills', is cut short (to about 20 characters with ECC alone), which can remove the words Claude matches your request against. And 7 of 18 packs run code on every prompt or tool call; that's exactly what a star count hides.
+
+*Corrected 16 December 2026: the October version said a big pack pushes every skill to a bare name. Real Claude Code runs showed it shortens descriptions instead. Details in [BENCHMARK.md](BENCHMARK.md).*
 
 ## How it decides
 
@@ -67,8 +69,8 @@ Claude Code gives the whole skill list a small budget (about 1% of the context w
 - **Hidden Unicode** (zero-width and bidi-control characters) is checked across the whole `SKILL.md`, because the agent reads every word, plus shell scripts and hook commands. Joiners between two non-Latin characters (emoji, Persian, Arabic, Indic scripts) are normal writing and are not flagged.
 - **Diff mode** matches skills by name, hooks by config file, event and command, and flagged code by file and line text, so a finding that only moved to a different line is not reported as new. A skill counts as changed when its `SKILL.md` content changed (a hash is kept per skill), even if its size did not.
 - Counts describe **capability, not intent**. A `rm -rf "$TMP_DIR"` in a cleanup script is normal. Read the `--details` output before judging.
-- **What the agent really sees.** Claude Code loads skills from `<skills folder>/<skill-name>/SKILL.md`, one level deep. A `SKILL.md` deeper than that, such as inside a whole repo copied into `~/.claude/skills`, is never loaded, so it's reported separately; its scripts, hooks and flagged lines are set aside too, because they never run. Scanning a GitHub repo treats every skill in it as installed.
-- **The skill listing.** Claude Code lists every skill's name each turn and drops descriptions once the listing passes about 1% of the model's context window (≈2,000 tokens for a 200k model; use `--context-window 1000000` for 1M models). Each description is capped at 1,536 characters. Which skills keep their description depends on usage, which isn't visible on disk, so the split is an estimate.
+- **What the agent really sees.** Claude Code loads skills from `<skills folder>/<skill-name>/SKILL.md`, one level deep. A `SKILL.md` deeper than that, such as inside a whole repo copied into `~/.claude/skills`, is never loaded, so it's reported separately; its scripts, hooks and flagged lines are set aside too, because they never run. A folder with `.claude-plugin/plugin.json` is read as one plugin, the same way: skills load from the folders its manifest names (default `skills/`), one level deep. Scanning any other repo treats every skill in it as installed.
+- **The skill listing.** Each turn Claude Code lists every skill and slash command as `name: description`, within a budget of 30,000 characters (measured in Claude Code 2.1.347 on Haiku, Sonnet and Opus 5.5: its debug log says `Skill listing over budget: … > 30000 budget — descriptions will be truncated`). Its own built-in skills use about 6,600 of those characters and keep their full text. Names always fit first; when the rest doesn't fit, longer descriptions are cut evenly to share what's left, and shorter ones keep their full text. Only when the names alone don't fit are descriptions dropped. Each description is also capped at 1,536 characters. Plugin entries are listed as `plugin:name`, and a plugin's slash commands (`commands/*.md`, or the folders its manifest names) count too. Use `--listing-budget` if you've changed the budget (`SLASH_COMMAND_TOOL_CHAR_BUDGET`). We checked these figures against real Claude Code runs on eight plugins: listed entries matched (within 2), and cut lengths are estimates, usually within about 10%.
 - **Review first** = reads credential files, pipes a download into a shell, hidden Unicode. These are the few lines worth a human look; running shell commands is normal for tools and is shown as context only.
 
 ## Use it in CI

@@ -70,7 +70,9 @@ def render(r: Report, ins: Insights, version: str, hide=lambda t: t, shown_root:
         t1 = ("Skills in this pack", _n(len(r.skills)), f"{_n(r.skill_files)} SKILL.md files incl. copies"
               if r.skill_files != len(r.skills) else "no duplicate copies")
     t2 = ("Skill listing, every turn", f"≈{_n(lst.tokens)}",
-          f"tokens · {_n(lst.names_only)} skills name-only" if lst.names_only else "tokens · all fully described")
+          f"tokens · {_n(lst.names_only)} skills name-only" if lst.names_only else
+          f"tokens · {_n(lst.shortened)} descriptions cut to ≈{_n(lst.cut_to)} characters" if lst.shortened else
+          "tokens · all fully described")
     every = len(ins.every_action_hooks)
     t3 = ("Auto-run hooks", _n(len(r.hooks)), f"{_n(every)} on every prompt or tool call" if every else "none on every action")
     t4 = ("Review first", _n(len(ins.review_first)),
@@ -145,10 +147,10 @@ def render(r: Report, ins: Insights, version: str, hide=lambda t: t, shown_root:
             h.append(f"<li>Contacts {_n(n)} internal domain{'' if n == 1 else 's'}</li>")
         h.append("</ul>")
 
-    budget_note = (f"Claude Code lists every skill's name each turn and drops descriptions once the listing passes "
-                   f"about 1% of the model's context window (≈{_n(lst.budget)} tokens for a "
-                   f"{lst.context_window // 1000}k-token model). Which skills keep their description depends on "
-                   f"usage, which isn't visible on disk, so the split is an estimate.")
+    budget_note = (f"Claude Code lists every skill each turn within a budget of {_n(lst.budget_chars)} characters "
+                   f"(measured in Claude Code 2.1.347); its own built-in skills use part of it. When the listing "
+                   f"doesn't fit, longer descriptions are cut evenly to fit; only if the names alone don't fit are "
+                   f"descriptions dropped. Figures are estimates from the files on disk.")
     h.append("<footer><strong>How to read this</strong><ul>"
              "<li>Counts describe what code <em>can</em> do, not what it intends. Matches in docs, comments and "
              "tests are ignored.</li>"
